@@ -1,0 +1,225 @@
+name: Fork Windows Mind Map Studio Build
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 UTC+8)
+    - cron: '0 2 * * *'
+  push:
+    branches: [win-studio]
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Build even if upstream and plugin commits have not changed'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: '0'
+  GOFLAGS: -mod=readonly
+  UPSTREAM_REPO: https://github.com/Ciao1019/ArcMD.git
+  PLUGIN_REPO: https://github.com/wildalley/arcmd-mindmap-studio.git
+  RELEASE_TAG: windows-latest
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-windows:
+    name: Sync upstream and build Windows packages
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork workflow branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync upstream main and merge Mind Map Studio branch
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch --no-tags upstream main
+          git fetch --no-tags origin feat/mindmap-studio
+
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          PR_SHA=$(git rev-parse origin/feat/mindmap-studio)
+          PLUGIN_SHA=$(git ls-remote "$PLUGIN_REPO" refs/heads/main | awk '{print $1}')
+          FINGERPRINT="upstream:${UPSTREAM_SHA:0:8}+pr:${PR_SHA:0:8}+plugin:${PLUGIN_SHA:0:8}"
+
+          {
+            echo "upstream_sha=$UPSTREAM_SHA"
+            echo "pr_sha=$PR_SHA"
+            echo "plugin_sha=$PLUGIN_SHA"
+            echo "fingerprint=$FINGERPRINT"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$EVENT_NAME" == "schedule" && "${FORCE_BUILD:-false}" != "true" ]]; then
+            existing_body=$(gh release view "$RELEASE_TAG" --json body --jq .body 2>/dev/null || true)
+            if grep -qF "$FINGERPRINT" <<< "$existing_body"; then
+              echo "No new commits since last build ($FINGERPRINT). Skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # Preserve optional isolated-instance patch if present in fork branch
+          if [[ -f .github/patches/isolated-instance.patch ]]; then
+            cp .github/patches/isolated-instance.patch "$RUNNER_TEMP/isolated-instance.patch"
+          fi
+
+          # Build on top of latest upstream/main + Mind Map Studio PR branch
+          git checkout --detach upstream/main
+          if ! git merge --no-edit origin/feat/mindmap-studio; then
+            echo "::error::Failed to auto-merge feat/mindmap-studio onto latest upstream/main ($UPSTREAM_SHA). Please rebase feat/mindmap-studio manually."
+            exit 1
+          fi
+
+          # Apply optional side-by-side ARCMD_ISOLATED=1 helper if it applies cleanly
+          if [[ -f "$RUNNER_TEMP/isolated-instance.patch" ]]; then
+            if git apply --check "$RUNNER_TEMP/isolated-instance.patch" 2>/dev/null; then
+              git apply "$RUNNER_TEMP/isolated-instance.patch"
+              echo "Applied optional ARCMD_ISOLATED helper patch."
+            else
+              echo "::warning::Optional ARCMD_ISOLATED patch skipped (already applied or upstream changed)."
+            fi
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        if: steps.sync.outputs.should_build == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Download dependencies and verify tests
+        if: steps.sync.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          go mod download
+          go test ./internal/i18n ./internal/mindmap ./internal/plugin ./internal/prefs
+
+      - name: Build Windows installer and portable ZIP
+        if: steps.sync.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          VERSION=$(go run ./tools/ci version)
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          go run ./tools/ci build windows/amd64
+
+      - name: Build companion Mind Map Studio WASM plugin ZIP
+        if: steps.sync.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          PLUGIN_DIR="$RUNNER_TEMP/arcmd-mindmap-studio"
+          rm -rf "$PLUGIN_DIR"
+          git clone --depth 1 "$PLUGIN_REPO" "$PLUGIN_DIR"
+
+          pushd "$PLUGIN_DIR" >/dev/null
+          go test ./...
+          PLUGIN_ID=$(python -c 'import json; print(json.load(open("arcmd-plugin.json", encoding="utf-8"))["id"])')
+          PLUGIN_VERSION=$(python -c 'import json; print(json.load(open("arcmd-plugin.json", encoding="utf-8"))["version"])')
+          STAGE="$RUNNER_TEMP/plugin-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/plugin.wasm" ./cmd/plugin
+          cp arcmd-plugin.json README.md "$STAGE/"
+          popd >/dev/null
+
+          PLUGIN_ZIP="dist/release/${PLUGIN_ID}-${PLUGIN_VERSION}.zip"
+          python - "$STAGE" "$PLUGIN_ZIP" <<'PY'
+          import os, sys, zipfile
+          stage, out_zip = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in sorted(os.listdir(stage)):
+                  full = os.path.join(stage, name)
+                  if os.path.isfile(full):
+                      zf.write(full, arcname=name)
+          PY
+
+          sha256sum "$PLUGIN_ZIP" | awk -v name="${PLUGIN_ID}-${PLUGIN_VERSION}.zip" '{print $1 "  " name}' >> dist/release/SHA256SUMS-windows-amd64.txt
+          sort -k2 -o dist/release/SHA256SUMS-windows-amd64.txt dist/release/SHA256SUMS-windows-amd64.txt
+          echo "PLUGIN_VERSION=$PLUGIN_VERSION" >> "$GITHUB_ENV"
+          ls -la dist/release
+
+      - name: Upload Windows build artifacts
+        if: steps.sync.outputs.should_build == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-mindmap-studio-${{ env.APP_VERSION }}
+          path: dist/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish rolling Windows Release
+        if: steps.sync.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          PR_SHA: ${{ steps.sync.outputs.pr_sha }}
+          PLUGIN_SHA: ${{ steps.sync.outputs.plugin_sha }}
+          FINGERPRINT: ${{ steps.sync.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## ArcMD Windows Mind Map Studio Build
+
+          Automated Windows build combining latest upstream \`Ciao1019/ArcMD\` (\`v${APP_VERSION}\`) with the **Mind Map Studio** extension (\`feat/mindmap-studio\`) and companion plugin \`dev.arcmd.mindmap-studio\` (\`v${PLUGIN_VERSION}\`).
+
+          - **Build time**: ${BUILD_DATE}
+          - **Upstream commit**: \`${UPSTREAM_SHA}\`
+          - **Feature branch commit**: \`${PR_SHA}\`
+          - **Plugin commit**: \`${PLUGIN_SHA}\`
+          - **Fingerprint**: \`${FINGERPRINT}\`
+
+          ### Included Files
+          - \`arcmd-setup-${APP_VERSION}-amd64.exe\` — Windows installer
+          - \`arcmd-${APP_VERSION}-windows-amd64.zip\` — Windows portable archive
+          - \`dev.arcmd.mindmap-studio-${PLUGIN_VERSION}.zip\` — Mind Map Studio plugin (install via **Library → Plugins → Install from local (.zip)…**)
+          - \`SHA256SUMS-windows-amd64.txt\` — SHA-256 checksums
+
+          > Tip: Set \`ARCMD_HOME=<dir>\` and \`ARCMD_ISOLATED=1\` if you want to run the portable build side-by-side with an existing official ArcMD installation.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Remove stale assets from previous versions so only current build artifacts remain
+            old_assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+            for asset in $old_assets; do
+              if [[ ! -f "dist/release/$asset" ]]; then
+                gh release delete-asset "$RELEASE_TAG" "$asset" --yes || true
+              fi
+            done
+            gh release upload "$RELEASE_TAG" dist/release/* --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "ArcMD v${APP_VERSION} + Mind Map Studio v${PLUGIN_VERSION} (Windows)" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --prerelease
+          else
+            gh release create "$RELEASE_TAG" dist/release/* \
+              --title "ArcMD v${APP_VERSION} + Mind Map Studio v${PLUGIN_VERSION} (Windows)" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --prerelease
+          fi

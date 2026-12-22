@@ -1,0 +1,23 @@
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 8390a75..72e271e 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -626,6 +626,9 @@ func (a *App) firstRun() error {
+ // spaces.json or legacy space migration.
+ func AcquireSingleInstance(cfg Config) bool {
+ 	mygo.App.SetPath(mygo.PathUserData, cfg.ConfigDir)
++	if os.Getenv("ARCMD_ISOLATED") == "1" {
++		return true
++	}
+ 	return mygo.App.RequestSingleInstanceLock()
+ }
+ 
+@@ -634,7 +637,7 @@ func (a *App) Run() error {
+ 	mygo.App.SetPath(mygo.PathUserData, a.cfg.ConfigDir)
+ 	// MyGo reopens crash.log in PathLogs when a packaged app starts.
+ 	mygo.App.SetPath(mygo.PathLogs, a.cfg.ConfigDir)
+-	if !mygo.App.RequestSingleInstanceLock() {
++	if os.Getenv("ARCMD_ISOLATED") != "1" && !mygo.App.RequestSingleInstanceLock() {
+ 		return nil
+ 	}
+ 	a.styleCfg.portablePath = discoverPortableStylePathFor(a.cfg)
