@@ -386,8 +386,11 @@ func (m *MindMap) studioOverlay(t *ui.Theme, page Page, viewItems []mindmap.Item
 				ui.Icon(iconSearch).Style(mygostyle.FontSize(16), mygostyle.TextColor(sic))
 			})
 			sb.OnClick(func() {
-				m.toggleSearch()
-				m.refresh()
+				if m.searchOpen {
+					m.CloseSearch()
+				} else {
+					m.OpenSearch()
+				}
 			})
 		})
 	}

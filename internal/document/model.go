@@ -30,10 +30,53 @@ import (
 // backgrounds, version 12 per-document heading numbering, version 13
 // blockquotes with structured children, version 14 hierarchical list
 // numbering, version 15 table cell vertical alignment, version 16 separate
-// text backgrounds from highlights, and version 17 table header row toggle,
-// explicit table pixel widths, and row heights. Older documents are read and
-// migrated in memory, and written back only when edited.
-const CurrentVersion = 17 // Version 17 adds table header toggle, explicit table width, and row heights.
+// text backgrounds from highlights, version 17 table header row toggle,
+// explicit table pixel widths, and row heights, version 18 table header
+// column toggle and table visual styles, and version 19 custom inline colors.
+// Older documents are migrated in memory and written back only when edited.
+const CurrentVersion = 19
+
+// TableStyle values for Block.TableStyle on table blocks.
+const (
+	TableStyleDefault    = ""
+	TableStyleHorizontal = "horizontal"
+	TableStyleThreeLine  = "three-line"
+	TableStyleStriped    = "striped"
+)
+
+// TableStyles lists supported table visual styles in display order.
+var TableStyles = []string{
+	TableStyleDefault,
+	TableStyleHorizontal,
+	TableStyleThreeLine,
+	TableStyleStriped,
+}
+
+// ValidTableStyle reports whether s is a valid Block.TableStyle value.
+func ValidTableStyle(s string) bool {
+	switch s {
+	case TableStyleDefault, TableStyleHorizontal, TableStyleThreeLine, TableStyleStriped:
+		return true
+	}
+	return false
+}
+
+// NormalizeTableStyle maps a user/HTML table style name to its canonical
+// Block.TableStyle value, returning TableStyleDefault ("") for default/unknown.
+func NormalizeTableStyle(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "default", "grid":
+		return TableStyleDefault
+	case "horizontal", "horiz", "minimal", "rules":
+		return TableStyleHorizontal
+	case "three-line", "threeline", "three_line", "booktabs", "academic":
+		return TableStyleThreeLine
+	case "striped", "zebra":
+		return TableStyleStriped
+	default:
+		return TableStyleDefault
+	}
+}
 
 // HeadingNumberingKey stores the page's numbering preference in Markdown frontmatter.
 const HeadingNumberingKey = "arcmd-heading-numbering"
@@ -107,8 +150,8 @@ type Style struct {
 	Code      bool   `json:"code,omitempty"`
 	Kbd       bool   `json:"kbd,omitempty"` // Keyboard key mark (version 9).
 	Link      string `json:"link,omitempty"`
-	// Color and Highlight name a text color and a highlight, one of
-	// TextColors and TextHighlights (version 3).
+	// Color and Background accept palette names or CSS hex literals.
+	// Highlight remains a separate, palette-only layer.
 	Color      string `json:"color,omitempty"`
 	Highlight  string `json:"highlight,omitempty"`
 	Background string `json:"background,omitempty"` // Text background beneath the highlight.
@@ -186,6 +229,8 @@ type Block struct {
 	Widths      []float32       `json:"widths,omitempty"`
 	TableWidth  float32         `json:"tableWidth,omitempty"` // Explicit table total width in DIP (version 17); 0 fits container.
 	NoHeader    bool            `json:"noHeader,omitempty"`   // Table first row is regular data, not a header (version 17).
+	HeaderCol   bool            `json:"headerCol,omitempty"`  // Table first column is styled as a header column (version 18).
+	TableStyle  string          `json:"tableStyle,omitempty"` // Table visual style: "" (grid), "horizontal", "three-line", "striped" (version 18).
 	RowHeight   float32         `json:"rowHeight,omitempty"`  // Custom minimum height of a table row in DIP (version 17); 0 is auto.
 	// Color is a callout's color, one of CalloutColors (version 2).
 	Color string `json:"color,omitempty"`
@@ -403,24 +448,31 @@ func (d *Document) linkFiles() {
 	walk(d.Blocks)
 }
 
-// unsupportedTextColors checks the same format boundary when loading an
-// older document and deciding whether an edit still fits its file format.
-func unsupportedTextColors(blocks []*Block, version int) bool {
+// textColorVersion returns the earliest format that preserves every inline
+// color, including those in nested blocks such as table cells.
+func textColorVersion(blocks []*Block) int {
+	version := 1
 	for _, b := range blocks {
 		if b == nil {
 			continue
 		}
 		for _, r := range b.Runs {
-			if version < 3 && (r.Style.Color != "" || r.Style.Highlight != "") ||
-				version < 16 && r.Style.Background != "" {
-				return true
+			st := r.Style
+			if strings.HasPrefix(st.Color, "#") || strings.HasPrefix(st.Background, "#") {
+				return 19
+			}
+			if st.Background != "" {
+				version = max(version, 16)
+			} else if st.Color != "" || st.Highlight != "" {
+				version = max(version, 3)
 			}
 		}
-		if unsupportedTextColors(b.Children, version) {
-			return true
+		version = max(version, textColorVersion(b.Children))
+		if version == 19 {
+			return version
 		}
 	}
-	return false
+	return version
 }
 
 // migrate brings a document of an older version to CurrentVersion. A
@@ -444,7 +496,7 @@ func (d *Document) migrate() error {
 	if d.Version < 2 && blockColor(d.Blocks) {
 		return errors.New("document: version 1 has no block colors")
 	}
-	if unsupportedTextColors(d.Blocks, d.Version) {
+	if d.Version < textColorVersion(d.Blocks) {
 		return fmt.Errorf("document: unsupported text color in version %d", d.Version)
 	}
 	var newer func([]*Block) bool
@@ -588,6 +640,9 @@ func (d *Document) migrate() error {
 	if d.Version < 17 && hasV17TableFields(d.Blocks) {
 		return errors.New("document: table header toggle, explicit table width, and row heights require version 17")
 	}
+	if d.Version < 18 && hasV18TableFields(d.Blocks) {
+		return errors.New("document: table header column and table styles require version 18")
+	}
 	d.Version = CurrentVersion
 	return nil
 }
@@ -601,10 +656,31 @@ func hasV17TableFields(blocks []*Block) bool {
 	return false
 }
 
+func hasV18TableFields(blocks []*Block) bool {
+	for _, b := range blocks {
+		if b != nil && (b.HeaderCol || b.TableStyle != "" || hasV18TableFields(b.Children)) {
+			return true
+		}
+	}
+	return false
+}
+
 // TableHasHeader reports whether b is a table whose first row is styled and
 // treated as a header row.
 func TableHasHeader(b *Block) bool {
 	return b != nil && b.Kind == "table" && !b.NoHeader
+}
+
+// TableHasHeaderCol reports whether b is a table whose first column is styled
+// as a header column.
+func TableHasHeaderCol(b *Block) bool {
+	return b != nil && b.Kind == "table" && b.HeaderCol
+}
+
+// TableIsHeaderCell reports whether the cell at (row, col) in table b is styled
+// as a header cell (either in the header row or header column).
+func TableIsHeaderCell(b *Block, row, col int) bool {
+	return b != nil && b.Kind == "table" && ((!b.NoHeader && row == 0) || (b.HeaderCol && col == 0))
 }
 
 // TableHasCustomSize reports whether a table has custom column widths, an
@@ -648,13 +724,14 @@ func (d *Document) encode(file bool) (string, error) {
 	if err := d.Validate(); err != nil {
 		return "", err
 	}
-	if file && !hasV17TableFields(d.Blocks) {
+	if file {
 		// Saves can run concurrently with editing. Only change the copy's header.
 		wire := *d
-		if unsupportedTextColors(d.Blocks, 15) {
-			wire.Version = 16
-		} else {
-			wire.Version = 15
+		wire.Version = max(15, textColorVersion(d.Blocks))
+		if wire.Version < 18 && hasV18TableFields(d.Blocks) {
+			wire.Version = 18
+		} else if wire.Version < 17 && hasV17TableFields(d.Blocks) {
+			wire.Version = 17
 		}
 		d = &wire
 	}
@@ -818,6 +895,8 @@ func (dh *docHasher) block(b *Block, includeLeafRuns bool, leafOverrides map[str
 	}
 	dh.float32(b.TableWidth)
 	dh.bool(b.NoHeader)
+	dh.bool(b.HeaderCol)
+	dh.str(b.TableStyle)
 	dh.float32(b.RowHeight)
 	dh.str(b.Color)
 	dh.bool(b.Folded)
@@ -937,7 +1016,7 @@ func SameBlock(a, b *Block) bool {
 		a.Level != b.Level || a.Indent != b.Indent || a.Start != b.Start ||
 		a.Checked != b.Checked || a.Language != b.Language ||
 		a.URL != b.URL || a.Align != b.Align || a.VAlign != b.VAlign ||
-		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.RowHeight != b.RowHeight ||
+		a.TableWidth != b.TableWidth || a.NoHeader != b.NoHeader || a.HeaderCol != b.HeaderCol || a.TableStyle != b.TableStyle || a.RowHeight != b.RowHeight ||
 		a.Color != b.Color || a.Folded != b.Folded ||
 		a.Background != b.Background || a.ColSpan != b.ColSpan ||
 		a.RowSpan != b.RowSpan || a.Emoji != b.Emoji ||
@@ -1061,6 +1140,12 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 		if b.NoHeader && b.Kind != "table" {
 			return errors.New("document: header flag outside table")
 		}
+		if b.HeaderCol && b.Kind != "table" {
+			return errors.New("document: header column flag outside table")
+		}
+		if b.TableStyle != "" && (b.Kind != "table" || !ValidTableStyle(b.TableStyle)) {
+			return errors.New("document: invalid table style")
+		}
 		if !(b.RowHeight >= 0 && b.RowHeight <= 10000) || b.RowHeight != 0 && b.Kind != "row" {
 			return errors.New("document: invalid table row height")
 		}
@@ -1077,8 +1162,8 @@ func (d *Document) validateWithLeafRuns(leafOverrides map[string][]Run) error {
 			if r.Style.Script != "" && r.Style.Script != "sup" && r.Style.Script != "sub" {
 				return errors.New("document: invalid script")
 			}
-			if r.Style.Color != "" && !oneOf(r.Style.Color, TextColors) || r.Style.Highlight != "" && !oneOf(r.Style.Highlight, TextHighlights) ||
-				r.Style.Background != "" && !oneOf(r.Style.Background, TextHighlights) {
+			if r.Style.Color != "" && !ValidInlineColor(r.Style.Color, TextColors) || r.Style.Highlight != "" && !oneOf(r.Style.Highlight, TextHighlights) ||
+				r.Style.Background != "" && !ValidInlineColor(r.Style.Background, TextHighlights) {
 				return errors.New("document: invalid text color")
 			}
 			if r.Style.Annotation != "" && !oneOf(r.Style.Annotation, Annotations) ||
@@ -1871,4 +1956,22 @@ func SplitCommentsByNewline(text string, comments []InlineComment) [][]InlineCom
 		out[idx] = append(out[idx], InlineComment{Offset: off, Text: c.Text})
 	}
 	return out
+}
+
+// ParseInlineHex accepts only literal #RRGGBB and #RRGGBBAA colors.
+// The same values can safely appear in HTML attributes and CSS declarations.
+func ParseInlineHex(value string) ([4]byte, bool) {
+	var rgba [4]byte
+	if (len(value) != 7 && len(value) != 9) || value[0] != '#' {
+		return rgba, false
+	}
+	rgba[3] = 255
+	_, err := hex.Decode(rgba[:], []byte(value[1:]))
+	return rgba, err == nil
+}
+
+// ValidInlineColor checks a nonempty foreground or background value.
+func ValidInlineColor(value string, palette []string) bool {
+	_, ok := ParseInlineHex(value)
+	return ok || oneOf(value, palette)
 }

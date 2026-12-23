@@ -81,6 +81,7 @@ var insertions = []insertion{
 	{name: "时序图", kind: "mermaid-seq", search: "mermaid sequence diagram shixutu sxt", icon: iconSequence, tint: "teal", category: "diagrams"},
 	{name: "状态图", kind: "mermaid-state", search: "mermaid state statediagram diagram zhuangtaitu ztt", icon: iconState, tint: "teal", category: "diagrams"},
 	{name: "时间线图", kind: "mermaid-timeline", search: "mermaid timeline diagram shijianxian sjx shijianxiantu sjxt", icon: iconTimeline, tint: "teal", category: "diagrams"},
+	{name: "实体关系图", kind: "mermaid-er", search: "mermaid er erdiagram entity relation diagram shitiguanxitu stgxt er图", icon: iconER, tint: "teal", category: "diagrams"},
 	{name: "手绘白板", kind: "whiteboard", search: "whiteboard excalidraw sketch canvas draw baiban bb shouhui sh", icon: iconWhiteboard, tint: "indigo", md: "```excalidraw", category: "diagrams"},
 	{name: "关联数据库视图", kind: "db-link", search: "database linked view db guanlianshitu glst shujuku sjk", icon: iconDatabase, tint: "blue", md: "<!-- arcmd-db:view -->", category: "database"},
 	{name: "内嵌数据库", kind: "db-new", search: "database embed inline db neiqianshujuku nqsjk", icon: iconDatabase, tint: "teal", category: "database"},
@@ -127,6 +128,7 @@ var (
 			{kind: "mermaid-seq"},
 			{kind: "mermaid-state"},
 			{kind: "mermaid-timeline"},
+			{kind: "mermaid-er"},
 			{kind: "whiteboard"},
 		},
 		"database": {
@@ -972,7 +974,7 @@ func turnItems(b *document.Block) []insertion {
 	}
 	for _, it := range insertions {
 		switch {
-		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
+		case it.kind == "rule" || it.kind == "table" || it.kind == "columns" || it.kind == "image" || it.kind == "pdf" || it.kind == "mermaid-flow" || it.kind == "mermaid-seq" || it.kind == "mermaid-state" || it.kind == "mermaid-timeline" || it.kind == "mermaid-er" || it.kind == "whiteboard" || it.kind == "db-link" || it.kind == "db-new":
 		case b.Kind == "code" && it.kind == "callout":
 		case b.Kind == "callout" && (it.kind == "code" || it.kind == "quote"):
 		default:
@@ -1005,7 +1007,7 @@ func (e *Editor) blockMenuHeight(b *document.Block) float32 {
 		h += 34
 	}
 	if b.Kind == "table" {
-		h += 34
+		h += 102
 		if document.TableHasCustomSize(b) {
 			h += 34
 		}
@@ -1036,6 +1038,9 @@ func blockSideMenuHeight(b *document.Block, sub string) float32 {
 	}
 	if sub == "listnum" {
 		return 114
+	}
+	if sub == "tablestyle" {
+		return 154
 	}
 	h := float32(80)
 	if b.Kind != "code" && b.Kind != "callout" && b.Kind != "rule" && b.Kind != "table" && b.Kind != "columns" {
@@ -1124,6 +1129,10 @@ func (e *Editor) blockMenu(surface ui.Element) {
 							hover(e.glassMenuRow("bm-table-header", iconTableHeader, mygostyle.Color{}, i18n.T("标题行"), "", glassRowOpts{checked: document.TableHasHeader(b)}, pal), "").OnClick(func() {
 								act(func() { e.Engine.SetTableHeader(id, b.NoHeader) })()
 							})
+							hover(e.glassMenuRow("bm-table-header-col", iconTableHeaderCol, mygostyle.Color{}, i18n.T("标题列"), "", glassRowOpts{checked: document.TableHasHeaderCol(b)}, pal), "").OnClick(func() {
+								act(func() { e.Engine.SetTableHeaderCol(id, !b.HeaderCol) })()
+							})
+							hover(e.glassMenuRow("bm-table-style", tableStyleIcon(b.TableStyle), mygostyle.Color{}, i18n.T("表格样式"), "›", glassRowOpts{subOpen: e.menuSub == "tablestyle"}, pal), "tablestyle")
 							if document.TableHasCustomSize(b) {
 								hover(e.glassMenuRow("bm-table-auto-widths", iconRotateCcw, mygostyle.Color{}, tableResetSizeLabel(b), "", glassRowOpts{}, pal), "").OnClick(func() {
 									act(func() { e.Engine.ResetTableSize(id) })()
@@ -1223,6 +1232,8 @@ func (e *Editor) blockMenu(surface ui.Element) {
 					if document.AllowsBlockBackground(b.Kind) {
 						rowOffset += 34
 					}
+				} else if e.menuSub == "tablestyle" {
+					rowOffset += 102
 				}
 				sideX := x + menuWidth + 4
 				if sideX+menuWidth > windowW-8 {
@@ -1273,6 +1284,14 @@ func (e *Editor) blockMenu(surface ui.Element) {
 								e.blockBgSwatches(b.Background, func(name string) {
 									act(func() { e.Engine.SetBlockBackground(id, name) })()
 								})
+							case "tablestyle":
+								curStyle := document.NormalizeTableStyle(b.TableStyle)
+								for _, item := range tableStyleItems() {
+									stVal := item.value
+									e.glassMenuRow("bm-ts-"+stVal, item.icon, mygostyle.Color{}, item.label, "", glassRowOpts{checked: curStyle == stVal}, pal).OnClick(func() {
+										act(func() { e.Engine.SetTableStyle(id, stVal) })()
+									})
+								}
 							case "listnum":
 								_, curNum, prevNum, adjacent := e.listNumInfo(id)
 								if prevNum > 0 && (!adjacent || b.Start > 0) {

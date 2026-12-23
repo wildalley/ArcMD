@@ -4,6 +4,7 @@ package mindmap
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -45,9 +46,11 @@ type State struct {
 	spineY          float32
 	hasSpine        bool
 	revision        *ui.Signal[uint64]
-	Target          ui.Rect // selected node in unscaled map coordinates
+	Target          ui.Rect // selected node, or the folded branch it is in, in unscaled map coordinates
 	closed          map[string]bool
-	Width, Height   float32 // natural size, independent of zoom
+	held            string   // node kept in place, see Hold; "" once the whole map is arranged anew
+	heldAt          ui.Point // its place in the last layout
+	Width, Height   float32  // natural size, independent of zoom
 }
 
 type Options struct {
@@ -58,28 +61,35 @@ type Options struct {
 	PanEnd         func()
 	Locate         bool
 	BothSides      bool
-	Layout         LayoutKind      // optional explicit structure layout; "" falls back to BothSides
-	NodeShape      NodeShape       // optional node corner/frame style: "", "rect", "pill"
-	Connector      ConnectorStyle  // optional connector routing: "", "curve", "ortho", "rounded"
-	SpacingX       float32         // horizontal spacing multiplier (default 1.0)
-	SpacingY       float32         // vertical spacing multiplier (default 1.0)
-	Monochrome     bool            // use single primary branch color instead of rainbow branches
-	LineWidth      float32         // branch connector stroke multiplier (default 1.0)
-	Highlights     map[string]bool // optional node IDs to highlight (e.g. search matches)
-	MapTheme       *Theme          // optional mind-map theme override
+	Layout         LayoutKind     // optional explicit structure layout; "" falls back to BothSides
+	NodeShape      NodeShape      // optional node corner/frame style: "", "rect", "pill"
+	Connector      ConnectorStyle // optional connector routing: "", "curve", "ortho", "rounded"
+	SpacingX       float32        // horizontal spacing multiplier (default 1.0)
+	SpacingY       float32        // vertical spacing multiplier (default 1.0)
+	Monochrome     bool           // use single primary branch color instead of rainbow branches
+	LineWidth      float32        // branch connector stroke multiplier (default 1.0)
+	MapTheme       *Theme         // optional mind-map theme override
 	Zoom           float32
 	Selected       string
 	FocusID        string // optional node ID to focus once on this frame
 	Reveal         bool
 	Chosen         func(string)
-	Navigate       func(string)                   // arrow-key spatial navigation without stealing map focus
-	OnNodeKey      func(string, ui.KeyEvent) bool // XMind-style per-node keyboard shortcuts (Tab/Enter/Delete/Alt+Arrows)
-	// Visible is the viewport in scaled diagram coordinates. The selected
-	// node still exists offscreen when it must be revealed.
-	Visible                ui.Rect
+	Navigate       func(string) // arrow-key spatial navigation without stealing map focus
+	// Moved reports how far a new layout moved the held node, in unscaled
+	// coordinates, for the caller to move the map back by as much.
+	Moved func(dx, dy float32)
+	// Viewport returns the visible part in scaled diagram coordinates, asked
+	// after Moved. The selected node still exists offscreen when it must be
+	// revealed.
+	Viewport               func() ui.Rect
 	Prepare                func(index int) bool // measure a newly visible rich node
 	FoldLabel, UnfoldLabel string
 	NodeMenu               func(ui.Element, string)
+	OnNodeKey              func(string, ui.KeyEvent) bool
+	OnNodeFocus            func(id string, focused bool) // a node takes or loses the keyboard focus
+	Highlights             map[string]bool
+	HighlightFill          style.Color
+	HighlightCurrentFill   style.Color
 }
 
 type node struct {
@@ -138,6 +148,7 @@ func (s *State) HasFoldable() bool {
 
 // UnfoldAll opens every folded branch in the map.
 func (s *State) UnfoldAll() {
+	s.Release()
 	if len(s.closed) == 0 {
 		return
 	}
@@ -175,6 +186,7 @@ func (s *State) SetFolded(id string, folded bool) {
 		}
 		delete(s.closed, id)
 	}
+	s.Hold(id)
 	s.invalidate()
 }
 
@@ -249,6 +261,7 @@ func (s *State) FoldSubtree(items []Item, id string, folded bool) {
 		}
 	}
 	walk(idx)
+	s.Hold(id)
 	s.invalidate()
 }
 
@@ -269,6 +282,7 @@ func (s *State) ShowDepth(items []Item, maxDepth int) {
 // CollapseBranches folds nodes at Depth >= minDepth that have children, while
 // keeping ancestors of keepAncestorOf open so the active selection stays visible.
 func (s *State) CollapseBranches(items []Item, minDepth int, keepAncestorOf string) {
+	s.Release()
 	if s.closed == nil {
 		s.closed = map[string]bool{}
 	}
@@ -326,6 +340,154 @@ func (s *State) hasClosedAncestor(items []Item, id string) bool {
 	return false
 }
 
+// UnfoldAncestors expands any folded ancestor branch of id so it becomes visible.
+// The outermost of them is the one shown now, so it is the node kept in place.
+func (s *State) UnfoldAncestors(items []Item, id string) {
+	if len(s.closed) == 0 || id == "" {
+		return
+	}
+	idx, ok := s.nodeIndex[id]
+	if !ok || idx < 0 || idx >= len(s.nodes) {
+		return
+	}
+	n := len(items)
+	outermost := ""
+	for p := s.nodes[idx].parent; p >= 0 && p < len(s.nodes); p = s.nodes[p].parent {
+		if p < n && s.closed[items[p].ID] {
+			outermost = items[p].ID
+			delete(s.closed, outermost)
+		}
+	}
+	if outermost != "" {
+		s.Hold(outermost)
+		s.invalidate()
+	}
+}
+
+// Hold keeps node id in place on the screen as the tree around it changes.
+func (s *State) Hold(id string) {
+	if at, ok := s.place(id); ok {
+		s.held, s.heldAt = id, at
+	}
+}
+
+// Held reports whether a node is kept in place, as folding or opening one does.
+func (s *State) Held() bool { return s.held != "" }
+
+// Release lets the map be arranged anew, as to center it.
+func (s *State) Release() { s.held = "" }
+
+// followHeld tells the caller how far a new layout moved the held node.
+func (s *State) followHeld(moved func(dx, dy float32)) {
+	if s.held == "" {
+		return
+	}
+	at, ok := s.place(s.held)
+	if !ok {
+		s.Release()
+		return
+	}
+	if moved != nil {
+		moved(at.X-s.heldAt.X, at.Y-s.heldAt.Y)
+	}
+	s.heldAt = at
+}
+
+// place returns where a shown node meets the line from its parent, which stays
+// as its text changes, in unscaled map coordinates.
+func (s *State) place(id string) (ui.Point, bool) {
+	i, ok := s.nodeIndex[id]
+	if !ok || !s.nodes[i].shown {
+		return ui.Point{}, false
+	}
+	nd := &s.nodes[i]
+	at := ui.Point{X: s.ox + nd.x, Y: s.oy + nd.y + nd.h/2}
+	if nd.left {
+		at.X += nd.w
+	}
+	return at, true
+}
+
+// extent is what a part of the map takes up along one axis of a view.
+type extent struct{ from, to float32 }
+
+// eachPart calls f with the place in view v, across and down, of every shown node
+// and of the line to its parent. The view is in scaled diagram coordinates.
+func (s *State) eachPart(v ui.Rect, zoom float32, f func(part [2]extent)) {
+	place := func(x0, y0, x1, y1 float32) {
+		f([2]extent{{(s.ox+x0)*zoom - v.X, (s.ox+x1)*zoom - v.X}, {(s.oy+y0)*zoom - v.Y, (s.oy+y1)*zoom - v.Y}})
+	}
+	for i := range s.nodes {
+		nd := &s.nodes[i]
+		if !nd.shown {
+			continue
+		}
+		place(nd.x, nd.y, nd.x+nd.w, nd.y+nd.h)
+		if nd.parent < 0 {
+			continue
+		}
+		up := &s.nodes[nd.parent]
+		x0, x1 := up.x+up.w, nd.x
+		if nd.left {
+			x0, x1 = nd.x+nd.w, up.x
+		}
+		y0, y1 := up.y+up.h/2, nd.y+nd.h/2
+		place(x0, min(y0, y1), x1, max(y0, y1))
+	}
+}
+
+// intoView returns how far e must move to be in a view of the given size: all of
+// it, or enough to fill half the view.
+func intoView(e extent, view float32) float32 {
+	need := min(e.to-e.from, view/2)
+	return max(0, need-e.to) + min(0, view-need-e.from)
+}
+
+// Reach returns the shortest move of the map that puts a node or a line into view
+// v. It is zero while one is there.
+func (s *State) Reach(v ui.Rect, zoom float32) ui.Point {
+	var move ui.Point
+	shortest := float32(math.MaxFloat32)
+	s.eachPart(v, zoom, func(part [2]extent) {
+		d := ui.Point{X: intoView(part[0], v.W), Y: intoView(part[1], v.H)}
+		if far := d.X*d.X + d.Y*d.Y; far < shortest {
+			move, shortest = d, far
+		}
+	})
+	return move
+}
+
+// Pan returns how much of a move by dx, dy the map makes in view v. It stops when
+// the last part of the map on that way is about to leave the view. A gap with more
+// of the map behind it can be crossed.
+func (s *State) Pan(v ui.Rect, zoom, dx, dy float32) ui.Point {
+	view, move := [2]float32{v.W, v.H}, [2]float32{dx, dy}
+	for axis := range move {
+		// What the map has on this way, straight ahead and behind. The last move may
+		// have put a part right at the edge, give or take a rounding error.
+		way := extent{math.MaxFloat32, -math.MaxFloat32}
+		s.eachPart(v, zoom, func(part [2]extent) {
+			if off := intoView(part[1-axis], view[1-axis]); -.5 < off && off < .5 {
+				way.from, way.to = min(way.from, part[axis].from), max(way.to, part[axis].to)
+			}
+		})
+		if way.from > way.to {
+			way = [2]extent{{-v.X, s.Width*zoom - v.X}, {-v.Y, s.Height*zoom - v.Y}}[axis]
+		}
+		d := move[axis]
+		back := intoView(extent{way.from + d, way.to + d}, view[axis])
+		if d > 0 {
+			move[axis] = max(0, d+min(0, back))
+		} else {
+			move[axis] = min(0, d+max(0, back))
+		}
+		if axis == 0 {
+			v.X -= move[axis]
+		}
+	}
+	return ui.Point{X: move[0], Y: move[1]}
+}
+
 // invalidate notifies mounted maps after a change to the visible tree.
 func (s *State) invalidate() {
 	s.layoutRevision = 0
@@ -336,6 +498,15 @@ func (s *State) invalidate() {
 
 func useUnderlineLeaf(shape NodeShape, item Item) bool {
 	return shape == ShapeDefault && item.Depth > 0 && !item.Panel
+}
+
+// Revision changes with the visible tree. What shows its folds outside the map,
+// as a toolbar does, reads it to follow them.
+func (s *State) Revision() uint64 {
+	if s.revision == nil {
+		s.revision = ui.NewSignal(uint64(0))
+	}
+	return s.revision.Get()
 }
 
 func (s *State) layout(rootItem Item, items []Item, o Options) {
@@ -754,9 +925,13 @@ func (s *State) layout(rootItem Item, items []Item, o Options) {
 	ox, oy := pad-minX, pad-minY
 	s.Width, s.Height = maxX-minX+2*pad, maxY-minY+2*pad
 	s.nodes, s.nodeIndex, s.ox, s.oy = nodes, nodeIndex, ox, oy
+	if s.layoutBothSides != o.BothSides || s.layoutKind != layoutKind || s.layoutShape != shape || s.layoutSpacingX != sx || s.layoutSpacingY != sy {
+		s.Release()
+	}
 	s.layoutRevision, s.layoutBothSides = o.LayoutRevision, o.BothSides
 	s.layoutKind, s.layoutShape = layoutKind, shape
 	s.layoutSpacingX, s.layoutSpacingY = sx, sy
+	s.followHeld(o.Moved)
 }
 
 func (s *State) hitTest(items []Item, x, y, slack float32) string {
@@ -894,22 +1069,22 @@ func navHorizontalTarget(nodes []node, items []Item, i, dir int) string {
 // View reuses unscaled geometry while panning and zooming.
 func View(s *State, rootItem Item, items []Item, o Options) ui.Element {
 	c := ui.Current()
-	if s.revision == nil {
-		s.revision = ui.NewSignal(uint64(0))
-	}
 	type mapKey struct {
 		rev  uint64
 		dark bool
 	}
 	return ui.Box().Style(style.NoShrink(true)).Children(func() {
-		ui.DynamicOn(func() mapKey { return mapKey{s.revision.Get(), c.Theme().Dark} }, func(mapKey) {
+		ui.DynamicOn(func() mapKey { return mapKey{s.Revision(), c.Theme().Dark} }, func(mapKey) {
 			buildMap(s, rootItem, items, o)
+			// Revealing once is enough: again, it would undo the next fold.
+			o.Reveal = false
 		})
 	})
 }
 
-func buildMap(s *State, rootItem Item, items []Item, o Options) {
-	c := ui.Current()
+// Arrange lays the map out if it changed and finds the selected node. View does
+// so too; calling it first lets the caller choose the view that is then built.
+func (s *State) Arrange(rootItem Item, items []Item, o Options) {
 	effLayout := o.EffectiveLayout()
 	effSX, effSY := o.EffectiveSpacing()
 	if o.LayoutRevision == 0 ||
@@ -923,10 +1098,24 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 		(o.Reveal && s.hasClosedAncestor(items, o.Selected)) {
 		s.layout(rootItem, items, o)
 	}
+	if idx, ok := s.nodeIndex[o.Selected]; ok && o.Selected != "" {
+		// A node in a folded branch is looked for at that branch.
+		for !s.nodes[idx].shown && s.nodes[idx].parent >= 0 {
+			idx = s.nodes[idx].parent
+		}
+		nd := &s.nodes[idx]
+		s.Target = ui.Rect{X: s.ox + nd.x, Y: s.oy + nd.y, W: nd.w, H: nd.h}
+	}
+}
+
+func buildMap(s *State, rootItem Item, items []Item, o Options) {
+	c := ui.Current()
+	s.Arrange(rootItem, items, o)
 	t := ui.Untrack(func() *ui.Theme { return c.Theme() })
 	nodes, ox, oy := s.nodes, s.ox, s.oy
 	n, title := len(items), rootItem.Text
 	shape := o.NodeShape
+	effLayout := o.EffectiveLayout()
 	connStyle := o.EffectiveConnector()
 	bgCol := effectiveBackground(t, o)
 	textCol := effectiveText(t, o)
@@ -938,14 +1127,11 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 	if z <= 0 {
 		z = 1
 	}
-	if o.Selected != "" {
-		if idx, ok := s.nodeIndex[o.Selected]; ok && idx >= 0 && idx < len(nodes) && nodes[idx].shown {
-			nd := nodes[idx]
-			s.Target = ui.Rect{X: ox + nd.x, Y: oy + nd.y, W: nd.w, H: nd.h}
-		}
+	var v ui.Rect
+	if o.Viewport != nil {
+		v = o.Viewport()
 	}
 	visible := func(x0, y0, x1, y1 float32) bool {
-		v := o.Visible
 		return v.W <= 0 || v.H <= 0 || ((min(x0, x1)+ox)*z <= v.X+v.W+36 && (max(x0, x1)+ox)*z >= v.X-36 && (min(y0, y1)+oy)*z <= v.Y+v.H+36 && (max(y0, y1)+oy)*z >= v.Y-36)
 	}
 	box := ui.Box().Style(style.Width(s.Width), style.Height(s.Height), style.Origin(0, 0), style.Scale(z), style.NoShrink(true))
@@ -968,6 +1154,7 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 			spineCol.A = 255
 			p.Line(r.X+ox+s.spineX0, r.Y+oy+s.spineY, r.X+ox+s.spineX1, r.Y+oy+s.spineY, 2.0*lwScale, spineCol)
 		}
+		var curve [][2]float32
 		var drawBranch func(i int)
 		drawBranch = func(i int) {
 			nd := nodes[i]
@@ -979,7 +1166,8 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 				item = items[i]
 			}
 			selected := o.Selected != "" && item.ID == o.Selected
-			lod := z < 0.32 && nd.h*z < 9 && !selected && i < n && item.Depth > 0 && !item.Image
+			highlighted := len(o.Highlights) > 0 && o.Highlights[item.ID]
+			lod := z < 0.32 && nd.h*z < 9 && !selected && !highlighted && i < n && item.Depth > 0 && !item.Image
 			if lod {
 				if visible(nd.x, nd.y, nd.x+nd.w, nd.y+nd.h) {
 					ink := branchInkFor(t, o, nd.branch).Alpha(.55)
@@ -989,8 +1177,12 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 					p.Fill(ui.Rect{X: r.X + ox + nd.x, Y: r.Y + oy + nd.y, W: nd.w, H: nd.h}, ink, min(nd.h/2, 4))
 				}
 			} else if i < n && useUnderlineLeaf(shape, item) && visible(nd.x, nd.y+nd.h, nd.x+nd.w, nd.y+nd.h) {
-				x, y := r.X+ox+nd.x, r.Y+oy+nd.y+nd.h
-				p.Line(x, y, x+nd.w, y, .85, branchInkFor(t, o, nd.branch).Alpha(.42))
+				// In whole pixels of the display, for the painter moves both edges to
+				// them: a line not quite a pixel thick is not there in some places.
+				px := p.Scale()
+				h := max(1, float32(math.Round(float64(.85*px))))
+				y := float32(math.Round(float64((r.Y+oy+nd.y+nd.h)*px - h/2)))
+				p.Fill(ui.Rect{X: r.X + ox + nd.x, Y: y / px, W: nd.w, H: h / px}, branchInkFor(t, o, nd.branch).Alpha(.42), 0)
 			}
 			if i < n && s.closed[item.ID] {
 				return
@@ -1066,8 +1258,21 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 				}
 				if visible(x0, y0, x1, y1) {
 					px0, py0, px1, py1 := r.X+ox+x0, r.Y+oy+y0, r.X+ox+x1, r.Y+oy+y1
-					pts := connectorPolyline(px0, py0, px1, py1, vertical, connStyle, cornerR)
-					p.StrokePolyline(pts, width, col)
+					if !vertical && connStyle == ConnectorCurve {
+						dx := (px1 - px0) * .58
+						var rise float32
+						if py0-py1 < 2 && py1-py0 < 2 {
+							rise = t.Space(.8)
+						}
+						// Opaque polylines use MyGo's GPU segment renderer while
+						// retaining the cubic shape and its color on the canvas.
+						from, to := [2]float32{px0, py0}, [2]float32{px1, py1}
+						curve = appendCurve(append(curve[:0], from), from, [2]float32{px0 + dx, py0 - rise}, [2]float32{px1 - dx, py1 - rise}, to, .1/(p.Scale()*z), 8)
+						p.StrokePolyline(curve, width, col)
+					} else {
+						pts := connectorPolyline(px0, py0, px1, py1, vertical, connStyle, cornerR)
+						p.StrokePolyline(pts, width, col)
+					}
 				}
 				drawBranch(j)
 			}
@@ -1103,8 +1308,9 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 				text = item.Text
 			}
 			selected := o.Selected != "" && item.ID == o.Selected
+			highlighted := len(o.Highlights) > 0 && o.Highlights[item.ID]
 			inView := visible(nd.x, nd.y, nd.x+nd.w, nd.y+nd.h) || ((o.Reveal || o.Locate) && selected)
-			lod := z < 0.32 && nd.h*z < 9 && !selected && i < n && item.Depth > 0 && !item.Image
+			lod := z < 0.32 && nd.h*z < 9 && !selected && !highlighted && i < n && item.Depth > 0 && !item.Image
 			if inView && !lod {
 				fs, wt := labelFont(t, i, items)
 				if i < n && item.Draw != nil && o.Prepare != nil && o.Prepare(i) {
@@ -1114,6 +1320,9 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 					Role(ui.RoleButton).AccessSelected(selected).Label(text)
 				if o.FocusID != "" && o.FocusID == item.ID {
 					el.AutoFocus(ui.FocusOptions{PreventScroll: true})
+				}
+				if o.OnNodeFocus != nil {
+					el.OnFocus(func(on bool) { o.OnNodeFocus(item.ID, on) })
 				}
 				dragged := false
 				if o.Pan != nil {
@@ -1166,11 +1375,29 @@ func buildMap(s *State, rootItem Item, items []Item, o Options) {
 					el.Style(style.Background(bgCol.Alpha(0)), style.Radius(t.Space(1)))
 					el.Style(style.Hover(style.Background(style.Palette.SurfaceHover)))
 				}
-				if o.Highlights != nil && o.Highlights[item.ID] {
-					hlCol := style.RGB(0xF5, 0x9E, 0x0B)
-					el.Style(style.Background(hlCol.Alpha(.18)), style.BorderWidth(1.5), style.BorderColor(hlCol.Alpha(.85)))
-				}
-				if selected {
+				if highlighted {
+					matchFill := o.HighlightFill
+					if matchFill.A == 0 {
+						matchFill = t.Warning.Alpha(.25)
+					}
+					if selected && o.HighlightCurrentFill.A != 0 {
+						matchFill = o.HighlightCurrentFill
+					}
+					ringColor := t.Accent
+					ringWidth := float32(1.25)
+					if selected {
+						ringWidth = 1.75
+					} else {
+						ringColor = ringColor.Alpha(.55)
+					}
+					if i == n && item.Draw == nil {
+						el.Style(style.BorderWidth(ringWidth), style.BorderColor(ringColor))
+					} else if !item.Image {
+						el.Style(style.Background(matchFill), style.BorderWidth(ringWidth), style.BorderColor(ringColor))
+					} else {
+						el.Style(style.BorderWidth(ringWidth), style.BorderColor(ringColor))
+					}
+				} else if selected {
 					if item.CodeBlock {
 						el.Style(style.BorderWidth(1.25), style.BorderColor(branchCol.Alpha(.65)))
 					} else if item.Panel && !item.Image {
@@ -1255,8 +1482,7 @@ func (s *State) navigateFrom(rootItem Item, items []Item, i int, key ui.Key, lay
 			return ""
 		}
 		if i < n && s.closed[items[i].ID] {
-			delete(s.closed, items[i].ID)
-			s.invalidate()
+			s.SetFolded(items[i].ID, false)
 		}
 		return items[nd.kids[0]].ID
 	}
@@ -1354,6 +1580,24 @@ func (s *State) navigateFrom(rootItem Item, items []Item, i int, key ui.Key, lay
 		}
 	}
 	return ""
+}
+
+// appendCurve adds the points after a of straight pieces that stay within tol of the
+// curve from a to d with controls b and c. It halves the curve where it bends, at
+// most depth times over, so that a long line takes few more pieces than a short one.
+func appendCurve(points [][2]float32, a, b, c, d [2]float32, tol float32, depth int) [][2]float32 {
+	dx, dy := d[0]-a[0], d[1]-a[1]
+	off := max(float32(math.Abs(float64((b[0]-a[0])*dy-(b[1]-a[1])*dx))), float32(math.Abs(float64((c[0]-a[0])*dy-(c[1]-a[1])*dx))))
+	// A curve gets no further from its chord than 3/4 of the way to its controls.
+	if depth == 0 || .75*off <= tol*float32(math.Hypot(float64(dx), float64(dy))) {
+		return append(points, d)
+	}
+	mid := func(p, q [2]float32) [2]float32 { return [2]float32{(p[0] + q[0]) / 2, (p[1] + q[1]) / 2} }
+	ab, bc, cd := mid(a, b), mid(b, c), mid(c, d)
+	abc, bcd := mid(ab, bc), mid(bc, cd)
+	m := mid(abc, bcd)
+	points = appendCurve(points, a, ab, abc, m, tol, depth-1)
+	return appendCurve(points, m, bcd, cd, d, tol, depth-1)
 }
 
 // stackKids places kids one under another, the middle of them all at y.

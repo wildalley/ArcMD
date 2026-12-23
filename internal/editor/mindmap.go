@@ -61,26 +61,29 @@ type MindMap struct {
 	selected         string
 	focusID          string
 	focusRoot        string
+	keyNode          string // node picked with a click, an arrow key or a search; it takes Tab until it loses the focus
+	focusedNode      string // node with the keyboard focus, or empty
+	historyFrom      string // node that had the focus when the map ran undo or redo, until the next layout
+	newNode          string // block the map just added, shown while still empty until the caret leaves it
+	syncNewNode      string
 	headingsOnly     bool
 	syncHeadingsOnly bool
 	actions          MapActions
 	studio           *MindMapStudio
 	studioPopover    studioPopoverKind
 	studioQuickOpen  bool
-	searchOpen       bool
-	searchQuery      string
-	searchMatches    []string
-	searchCursor     int
 	locatePending    bool
 	foldInitialized  bool
 	fitRequested     bool
 	tree             mindmap.State
 	panX, panY       float32
+	paper            ui.Point // origin of the dotted paper in unscaled map coordinates
 	viewW, viewH     float32
 	zoom             float32
 	autoFit          bool
 	doc              *document.Document
 	revision         uint64
+	resourceGen      uint64
 	theme            ui.Theme
 	style            layoutPageKey
 	title            mindmap.Item
@@ -89,6 +92,11 @@ type MindMap struct {
 	ownerMap         map[string]string
 	bodies           map[string]*mapBody
 	cache            map[string]*cachedMapBlock
+	searchOpen       bool
+	searchFocus      bool
+	searchQuery      string
+	searchMatches    []string
+	searchIndex      int
 }
 
 // SetActions attaches host callbacks for branch extraction, image export and notifications.
@@ -207,6 +215,7 @@ func (m *MindMap) HasFoldable() bool {
 
 // CenterAndFit centers and fits the map into its viewport.
 func (m *MindMap) CenterAndFit() {
+	m.tree.Release()
 	m.autoFit = true
 	m.fitRequested = true
 	m.locatePending = true
@@ -224,6 +233,13 @@ func shouldSkipMapBlock(b *document.Block) bool {
 		return true
 	}
 	return b.Kind == "paragraph" && strings.TrimSpace(b.Text()) == ""
+}
+
+// skipsMapBlock is shouldSkipMapBlock, except that the block added last from
+// the map stays: an empty paragraph has no node otherwise, so Enter on a
+// paragraph or quote would look as if nothing happened.
+func skipsMapBlock(b *document.Block, newNode string) bool {
+	return shouldSkipMapBlock(b) && (b == nil || newNode == "" || b.ID != newNode)
 }
 
 // A short unformatted label gets the component's original typography. Other
@@ -280,6 +296,10 @@ func blockStamp(b *document.Block) (runsStamp, uint64) {
 	if b.NoHeader {
 		h = fnvMixByte(h, 1)
 	}
+	if b.HeaderCol {
+		h = fnvMixByte(h, 2)
+	}
+	h = fnvMixString(h, b.TableStyle)
 	h = fnvMixUint64(h, uint64(len(b.Children)))
 	if b.Kind == "table" {
 		for _, tr := range b.Children {
@@ -945,17 +965,75 @@ func (b *mapBody) paint(p *ui.Painter, r ui.Rect, z float32, showBadge bool, t *
 	})
 }
 
+// walkMapBlocks visits blocks[start:] in order with the depth each takes in
+// the map. A block the map leaves out is visited with shown false. sync and
+// the branch moves share it, so a move can check that it keeps every level.
+func walkMapBlocks(blocks []*document.Block, start int, headingsOnly bool, hints map[string]document.ListPlacement, newNode string, visit func(b *document.Block, depth, listNum int, shown bool)) {
+	var headings, lists, counters []int
+	for i := start; i < len(blocks); i++ {
+		b := blocks[i]
+		var listNum int
+		counters, listNum = document.AdvanceListCounters(b, counters)
+		// A formula or quote can occupy the entire body of a list item.
+		// Its marker still owns the indented content in the map.
+		skip := skipsMapBlock(b, newNode)
+		if skip && isList(b.Kind) && i+1 < len(blocks) && blocks[i+1].Indent > b.Indent {
+			skip = false
+		}
+		if skip || (headingsOnly && b.Kind != "heading") {
+			if b.Kind == "paragraph" && b.Indent == 0 {
+				lists = nil
+			}
+			visit(b, 0, listNum, false)
+			continue
+		}
+		if b.Kind == "heading" {
+			for len(headings) > 0 && headings[len(headings)-1] >= b.Level {
+				headings = headings[:len(headings)-1]
+			}
+		}
+		depth := len(headings)
+		placement, known := hints[b.ID]
+		if b.MapList != nil {
+			placement, known = *b.MapList, true
+		}
+		// A toggle owns the deeper blocks after it, as a list item does.
+		level, listItem, body := b.Indent, isList(b.Kind) || b.Kind == "toggle", false
+		if known {
+			level, listItem, body = placement.Depth, placement.Item, !placement.Item
+		}
+		if listItem {
+			for len(lists) > 0 && lists[len(lists)-1] >= level {
+				lists = lists[:len(lists)-1]
+			}
+			depth += len(lists)
+			lists = append(lists, level)
+		} else if body || (b.Kind != "heading" && b.Indent > 0) {
+			for len(lists) > 0 && (lists[len(lists)-1] > level || (!body && lists[len(lists)-1] == level)) {
+				lists = lists[:len(lists)-1]
+			}
+			depth += len(lists)
+		} else {
+			lists = nil
+		}
+		visit(b, depth, listNum, true)
+		if b.Kind == "heading" {
+			headings = append(headings, b.Level)
+		}
+	}
+}
+
 func (m *MindMap) sync(e *Editor, o Options) {
 	doc := e.Doc
 	key := layoutPageKey{has: true, page: o.Page, fontFamily: o.FontFamily, latinFontFamily: o.LatinFontFamily, lineHeight: o.LineHeight, column: m.wrapWidth}
 	reuse := m.theme == *o.Theme && sameLayoutPageKey(key, m.style) && m.syncHeadingsOnly == m.headingsOnly
-	if m.doc == doc && m.revision == e.Revision() && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle {
+	if m.doc == doc && m.revision == e.Revision() && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle && m.syncNewNode == m.newNode {
 		return
 	}
 	if m.cache == nil {
 		m.cache = make(map[string]*cachedMapBlock, len(doc.Blocks))
 	}
-	if m.doc == doc && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle && m.itemIndex != nil {
+	if m.doc == doc && reuse && m.importSource == doc.ImportSource && m.docTitle == o.DocTitle && m.syncNewNode == m.newNode && m.itemIndex != nil {
 		if change, ok := e.TextChangeSince(m.revision); ok {
 			if leaf, exists := e.Engine.LeafByID(change.ID); exists {
 				if idx, known := m.itemIndex[leaf.Owner]; known {
@@ -973,6 +1051,7 @@ func (m *MindMap) sync(e *Editor, o Options) {
 
 	m.layoutRevision++
 	m.syncHeadingsOnly = m.headingsOnly
+	m.syncNewNode = m.newNode
 	m.theme = *o.Theme
 	m.style = key
 	m.style.page = clonePage(o.Page)
@@ -1028,60 +1107,16 @@ func (m *MindMap) sync(e *Editor, o Options) {
 	}
 
 	lastVisible := m.title.ID
-	var headings, lists, counters []int
-	for i := start; i < len(doc.Blocks); i++ {
-		b := doc.Blocks[i]
-		var listNum int
-		counters, listNum = document.AdvanceListCounters(b, counters)
-		// A formula or quote can occupy the entire body of a list item.
-		// Its marker still owns the indented content in the map.
-		skip := shouldSkipMapBlock(b)
-		if skip && isList(b.Kind) && i+1 < len(doc.Blocks) && doc.Blocks[i+1].Indent > b.Indent {
-			skip = false
-		}
-		if skip || (m.headingsOnly && b.Kind != "heading") {
+	walkMapBlocks(doc.Blocks, start, m.headingsOnly, m.importHints, m.newNode, func(b *document.Block, depth, listNum int, shown bool) {
+		if !shown {
 			m.itemIndex[b.ID] = -2
 			m.ownerMap[b.ID] = lastVisible
-			if b.Kind == "paragraph" && b.Indent == 0 {
-				lists = nil
-			}
-			continue
-		}
-		if b.Kind == "heading" {
-			for len(headings) > 0 && headings[len(headings)-1] >= b.Level {
-				headings = headings[:len(headings)-1]
-			}
-		}
-		depth := len(headings)
-		placement, known := m.importHints[b.ID]
-		if b.MapList != nil {
-			placement, known = *b.MapList, true
-		}
-		level, listItem, body := b.Indent, isList(b.Kind), false
-		if known {
-			level, listItem, body = placement.Depth, placement.Item, !placement.Item
-		}
-		if listItem {
-			for len(lists) > 0 && lists[len(lists)-1] >= level {
-				lists = lists[:len(lists)-1]
-			}
-			depth += len(lists)
-			lists = append(lists, level)
-		} else if body || (b.Kind != "heading" && b.Indent > 0) {
-			for len(lists) > 0 && (lists[len(lists)-1] > level || (!body && lists[len(lists)-1] == level)) {
-				lists = lists[:len(lists)-1]
-			}
-			depth += len(lists)
-		} else {
-			lists = nil
+			return
 		}
 		m.itemIndex[b.ID] = len(m.items)
 		m.items = append(m.items, m.buildItem(b, depth, listNum, reuse, o.Theme))
 		lastVisible = b.ID
-		if b.Kind == "heading" {
-			headings = append(headings, b.Level)
-		}
-	}
+	})
 	if len(m.cache) > len(doc.Blocks)*2+64 {
 		for id := range m.cache {
 			if _, ok := m.itemIndex[id]; !ok {
@@ -1092,7 +1127,7 @@ func (m *MindMap) sync(e *Editor, o Options) {
 }
 
 func (m *MindMap) tryIncrementalUpdate(blk *document.Block, idx int, reuse bool, o Options) bool {
-	skippedNow := shouldSkipMapBlock(blk)
+	skippedNow := skipsMapBlock(blk, m.newNode)
 	if idx == -2 {
 		return skippedNow
 	}
@@ -1317,12 +1352,37 @@ func mapTableWidth(b *document.Block, limit float32) float32 {
 	return max(80, target)
 }
 
+// inView returns what the pane shows, in scaled diagram coordinates.
+func (m *MindMap) inView() ui.Rect {
+	return ui.Rect{X: -m.panX, Y: -m.panY, W: m.viewW, H: m.viewH}
+}
+
+// keepInView moves the map back by the least that leaves a part of it in view.
+func (m *MindMap) keepInView() {
+	d := m.tree.Reach(m.inView(), m.zoom)
+	m.panX += d.X
+	m.panY += d.Y
+}
+
 func (m *MindMap) pan(dx, dy float32) {
 	m.gestureChanged = true
 	m.autoFit = false
 	m.fitRequested = false
-	m.panX += dx
-	m.panY += dy
+	d := m.tree.Pan(m.inView(), m.zoom, dx, dy)
+	m.panX += d.X
+	m.panY += d.Y
+	if m.offset != nil {
+		m.offset.Set(ui.Point{X: m.panX, Y: m.panY})
+	}
+}
+
+// keepHeld moves the map back after a layout moved the held node, which so stays
+// where it is on the screen, as does the paper under it.
+func (m *MindMap) keepHeld(dx, dy float32) {
+	m.panX -= dx * m.zoom
+	m.panY -= dy * m.zoom
+	m.paper.X += dx
+	m.paper.Y += dy
 	if m.offset != nil {
 		m.offset.Set(ui.Point{X: m.panX, Y: m.panY})
 	}
@@ -1334,9 +1394,15 @@ func (m *MindMap) zoomAt(x, y, factor float32) {
 	}
 	next := min(3.0, max(.10, m.zoom*factor))
 	ratio := next / m.zoom
+	// What is under the pointer stays there. Beside the map that is the nearest
+	// point of its edge, or zooming in would push the map away.
+	x = min(max(x, m.panX), m.panX+m.tree.Width*m.zoom)
+	y = min(max(y, m.panY), m.panY+m.tree.Height*m.zoom)
 	m.panX = x - (x-m.panX)*ratio
 	m.panY = y - (y-m.panY)*ratio
 	m.zoom = next
+	// Around an empty spot the map can still go out of view.
+	m.keepInView()
 	m.gestureChanged = true
 	m.autoFit = false
 	m.fitRequested = false
@@ -1424,13 +1490,7 @@ func mapLayoutSwitch(both bool, choose func(bool)) {
 			if i == 1 {
 				name = i18n.T("双侧布局")
 			}
-			segment := parts.Segment().Style(
-				mygostyle.Width(28),
-				mygostyle.Height(22),
-				mygostyle.Radius(5),
-				mygostyle.Align(mygostyle.Center),
-				mygostyle.Justify(mygostyle.Center),
-			).Label(name).Tooltip(name)
+			segment := parts.Segment().Style(mygostyle.Width(27), mygostyle.Height(20), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center)).Style(mygostyle.Radius(5)).Label(name).Tooltip(name)
 			ink := mygostyle.Palette.TextMuted
 			if i == selected {
 				fill := mygostyle.Palette.Background
@@ -1458,7 +1518,13 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 		}
 	})
 	// A document map can remain visible without a mounted writing surface.
-	loop := ui.OnFrame(func(ui.Frame) bool { m.refresh(); return false })
+	// It refreshes only on a change, not every frame.
+	loop := ui.OnFrame(func(ui.Frame) bool {
+		if m.doc != e.Doc || m.revision != e.Revision() || m.caret != e.Caret || m.resourceGen != e.resourceGeneration {
+			m.refresh()
+		}
+		return false
+	})
 	if e.mapUpdates == nil {
 		e.mapUpdates = make(map[*ui.FrameLoop]struct{})
 	}
@@ -1470,14 +1536,106 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 		m.autoFit = true
 	}
 	t := o.Theme
-	ui.Column().Key("map-pane").Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Percent(100)), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip)).Children(func() {
-		controls := ui.Row().Key("map-controls").Style(mygostyle.Height(36), mygostyle.Padding(0, 8, 0, 12), mygostyle.Gap(2), mygostyle.Align(mygostyle.Center))
+	pane := ui.Column().Key("map-pane").Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Percent(100)), mygostyle.MinWidth(0), mygostyle.MinHeight(0), mygostyle.Overflow(mygostyle.Clip))
+	pane.OnShortcut(ui.Cmd, ui.KeyF, func() {
+		m.OpenSearch()
+	})
+	pane.OnShortcut(ui.Cmd, ui.KeyG, func() {
+		if m.searchOpen {
+			_, viewItems, _ := m.viewTree()
+			m.stepSearchMatch(e, viewItems, 1)
+		}
+	})
+	pane.OnShortcut(ui.Cmd|ui.Shift, ui.KeyG, func() {
+		if m.searchOpen {
+			_, viewItems, _ := m.viewTree()
+			m.stepSearchMatch(e, viewItems, -1)
+		}
+	})
+	// A node keeps the focus after a click, and the map's edits are the
+	// editor's, so its undo history must answer here too. The search field
+	// inside the pane takes these keys for its own text first.
+	pane.OnShortcut(ui.Cmd, ui.KeyZ, func() {
+		if e == nil || e.ReadOnly || (m.searchOpen && m.focusedNode == "") {
+			return
+		}
+		m.runHistory(e.Undo)
+	})
+	pane.OnShortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
+		if e == nil || e.ReadOnly || (m.searchOpen && m.focusedNode == "") {
+			return
+		}
+		m.runHistory(e.Redo)
+	})
+	pane.OnShortcut(ui.Cmd, ui.KeyEqual, func() {
+		m.zoomAt(m.viewW/2, m.viewH/2, 1.2)
+		m.refresh()
+	})
+	pane.OnShortcut(ui.Cmd, ui.KeyMinus, func() {
+		m.zoomAt(m.viewW/2, m.viewH/2, 1/1.2)
+		m.refresh()
+	})
+	pane.OnShortcut(ui.Cmd, ui.Key0, func() {
+		m.CenterAndFit()
+		m.refresh()
+	})
+	pane.OnShortcut(0, ui.KeyEscape, func() {
+		if m.searchOpen {
+			m.CloseSearch()
+			return
+		}
+		if m.CloseStudioPopover() {
+			m.refresh()
+			return
+		}
+		if m.focusRoot != "" {
+			m.setFocusRoot("")
+			m.refresh()
+		}
+	})
+	pane.Children(func() {
+		controls := ui.Row().Key("map-controls").Style(mygostyle.Height(36), mygostyle.Padding(0, 8, 0, 12), mygostyle.Align(mygostyle.Center))
+		controlsSize := controls.Size()
+		// The divider changes the width without building the pane again.
+		room := func() float32 {
+			if w := controlsSize.Get().Width; w > 0 {
+				return w
+			}
+			return width
+		}
+		controls.Style(mygostyle.Dynamic(func() mygostyle.Attr {
+			if room() < 250 {
+				return mygostyle.Gap(0)
+			}
+			return mygostyle.Gap(2)
+		}))
 		controls.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			p.Line(r.X, r.Y+r.H-0.5, r.X+r.W, r.Y+r.H-0.5, 1, t.Border.Alpha(.45))
 		})
 		controls.Children(func() {
-			ui.DynamicOn(revision, func(uint64) {
-				if width >= 320 {
+			// A click counts only if the button it pressed is still there when it
+			// is let go, so the buttons are made again when one of them changes
+			// and not each time the map is.
+			type controlsKey struct {
+				bothSides, foldable, folded, searching, titled, percent, studioDock bool
+				popover                                                             studioPopoverKind
+			}
+			ui.DynamicOn(func() controlsKey {
+				revision()
+				m.tree.Revision()
+				w := room()
+				return controlsKey{
+					bothSides:  bothSides,
+					foldable:   m.tree.HasFoldable(),
+					folded:     m.tree.HasFolded(),
+					searching:  m.searchOpen,
+					titled:     w >= 320,
+					percent:    w >= 300,
+					studioDock: m.studio != nil && m.studio.FloatingDock,
+					popover:    m.studioPopover,
+				}
+			}, func(key controlsKey) {
+				if key.titled {
 					ui.Text(i18n.T("思维导图")).Style(mygostyle.Grow(1), mygostyle.MinWidth(0), mygostyle.SingleLine(true), mygostyle.FontSize(12), mygostyle.FontWeight(500), mygostyle.TextColor(t.TextMuted))
 				} else {
 					ui.Spacer()
@@ -1523,32 +1681,6 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 					if len(m.studio.Themes) > 0 || len(m.studio.Spacings) > 0 {
 						topStudioBtn("map-top-theme", iconPalette, i18n.T("切换主题配色"), m.studioPopover == studioPopoverTheme, studioPopoverTheme)
 					}
-					searchTopBtn := ui.ButtonBase().Key("map-top-search").Style(
-						mygostyle.Width(26),
-						mygostyle.Height(26),
-						mygostyle.Radius(6),
-						mygostyle.Align(mygostyle.Center),
-						mygostyle.Justify(mygostyle.Center),
-						mygostyle.Cursor(mygostyle.CursorPointer),
-					).Label(i18n.T("搜索导图节点")).Tooltip(i18n.T("搜索导图节点")).KeepFocus()
-					sic := t.Text.Alpha(.72)
-					if m.searchOpen {
-						if t.Dark {
-							searchTopBtn.Style(mygostyle.Background(accent.Alpha(.24)))
-						} else {
-							searchTopBtn.Style(mygostyle.Background(accent.Alpha(.12)))
-						}
-						sic = accent
-					} else {
-						searchTopBtn.Style(mygostyle.Hover(mygostyle.Background(t.Text.Alpha(.06))))
-					}
-					searchTopBtn.Children(func() {
-						ui.Icon(iconSearch).Style(mygostyle.FontSize(14), mygostyle.TextColor(sic))
-					})
-					searchTopBtn.OnClick(func() {
-						m.toggleSearch()
-						m.refresh()
-					})
 				}
 				if !studioDock {
 					mapLayoutSwitch(bothSides, func(next bool) {
@@ -1560,8 +1692,8 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 						m.refresh()
 					})
 				}
-				if m.tree.HasFoldable() {
-					if m.tree.HasFolded() {
+				if key.foldable {
+					if key.folded {
 						mapControlButton("map-fold", iconMapExpand, i18n.T("全部展开")).OnClick(func() {
 							m.UnfoldAll()
 							m.locatePending = true
@@ -1580,12 +1712,14 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 						m.zoomAt(m.viewW/2, m.viewH/2, 1/1.2)
 						m.refresh()
 					})
-					if width >= 270 {
-						pct := fmt.Sprintf("%d%%", int(math.Round(float64(m.zoom*100))))
+					if key.percent {
 						zb := ui.ButtonBase().Key("map-zoom-reset").Style(mygostyle.Height(24), mygostyle.Padding(0, 5, 0, 5), mygostyle.Radius(5), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center), mygostyle.Cursor(mygostyle.CursorPointer)).Label(i18n.T("重置缩放")).Tooltip(i18n.T("重置缩放 (100%)")).KeepFocus()
 						zb.Style(mygostyle.Hover(mygostyle.Background(t.Text.Alpha(.06))))
 						zb.Children(func() {
-							ui.Text(pct).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(t.TextMuted), mygostyle.NoWrap(true))
+							ui.Text(func() string {
+								revision()
+								return fmt.Sprintf("%d%%", int(math.Round(float64(m.zoom*100))))
+							}).Style(mygostyle.FontSize(11), mygostyle.FontWeight(500), mygostyle.TextColor(t.TextMuted), mygostyle.NoWrap(true))
 						})
 						zb.OnClick(func() {
 							m.autoFit = false
@@ -1601,10 +1735,19 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 					})
 				}
 				mapControlButton("map-fit", iconMapCenter, i18n.T("居中并适应画布")).OnClick(func() {
-					m.autoFit = true
-					m.fitRequested = true
-					m.locatePending = true
+					m.CenterAndFit()
 					m.refresh()
+				})
+				searchBtn := mapControlButton("map-search", iconSearch, i18n.T("查找节点 (⌘F)")).Label(i18n.T("查找节点"))
+				if key.searching {
+					searchBtn.Style(mygostyle.Background(t.Text.Alpha(.08)))
+				}
+				searchBtn.OnClick(func() {
+					if m.searchOpen {
+						m.CloseSearch()
+					} else {
+						m.OpenSearch()
+					}
 				})
 				if onClose != nil {
 					tip := closeTip
@@ -1619,31 +1762,14 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 		})
 
 		stage := ui.Box().Key("map-stage").Style(mygostyle.Grow(1), mygostyle.MinHeight(0), mygostyle.MinWidth(0), mygostyle.Overflow(mygostyle.Clip))
+		stageSize := stage.Size()
 		stage.Children(func() {
 			canvasBg := func() mygostyle.Color {
 				revision()
 				return mindmap.ResolveCanvasBackground(t, m.resolvedMindMapOptions(mindmap.Options{}, bothSides))
 			}
-			sc := ui.Box().Key("map-viewport").Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill), mygostyle.MinHeight(0), mygostyle.MinWidth(0), mygostyle.Background(canvasBg), mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorGrab)).Label(i18n.T("思维导图画布"))
+			sc := ui.Box().Key("map-viewport").Style(mygostyle.Width(mygostyle.Percent(100)), mygostyle.Height(mygostyle.Percent(100)), mygostyle.MinHeight(0), mygostyle.MinWidth(0), mygostyle.Background(canvasBg), mygostyle.Overflow(mygostyle.Clip), mygostyle.Cursor(mygostyle.CursorGrab)).Label(i18n.T("思维导图画布"))
 			canvasinput.Handler(m.gesture).Gestures(sc)
-			sc.OnShortcut(0, ui.KeyEscape, func() {
-				if m.searchOpen {
-					m.closeSearch()
-					m.refresh()
-					return
-				}
-				if m.CloseStudioPopover() {
-					m.refresh()
-					return
-				}
-				if m.focusRoot != "" {
-					m.setFocusRoot("")
-					m.refresh()
-				}
-			})
-			sc.OnShortcut(ui.Cmd|ui.Ctrl, ui.Key0, func() {
-				m.SetZoom(1)
-			})
 			glassContextMenu(sc, t, e.page, func(menu *PopupMenu) {
 				_, items, _ := m.viewTree()
 				m.buildCanvasMenu(menu, items, bothSides, func(v bool) {
@@ -1681,11 +1807,11 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 				}
 				step := max(float32(16), 22*m.zoom)
 				dotColor := t.Text.Alpha(.055)
-				ox := float32(math.Mod(float64(m.panX), float64(step)))
+				ox := float32(math.Mod(float64(m.panX+m.paper.X*m.zoom), float64(step)))
 				if ox < 0 {
 					ox += step
 				}
-				oy := float32(math.Mod(float64(m.panY), float64(step)))
+				oy := float32(math.Mod(float64(m.panY+m.paper.Y*m.zoom), float64(step)))
 				if oy < 0 {
 					oy += step
 				}
@@ -1705,6 +1831,10 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 				}
 				ui.DynamicOn(func() mapLayoutKey { return mapLayoutKey{revision(), viewportSize.Get(), e.Caret, e.Revision()} }, func(key mapLayoutKey) {
 					v := ui.Rect{W: key.size.Width, H: key.size.Height}
+					resized := v.W != m.viewW || v.H != m.viewH
+					if resized {
+						m.tree.Release()
+					}
 					m.viewW, m.viewH = v.W, v.H
 					// Like StackMind's max-width:35em, this is a wrapping ceiling, not a
 					// node width. Leave room in the dock for the root and branch connectors.
@@ -1713,8 +1843,12 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 						share = .50
 					}
 					m.wrapWidth = max(80, min(35*14, float32(math.Floor(float64((width-12)*share)))))
+					if m.newNode != "" && e.Engine.LeafAt(e.Caret).Owner != m.newNode {
+						m.newNode = ""
+					}
 					bodyOpts := m.bodyOptions(o)
 					m.sync(e, bodyOpts)
+					m.resourceGen = e.resourceGeneration
 					caretOwner := e.Engine.LeafAt(e.Caret).Owner
 					if mapped, ok := m.ownerMap[caretOwner]; ok {
 						caretOwner = mapped
@@ -1727,7 +1861,29 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 					if reveal || m.selected == "" {
 						m.selected = caretOwner
 					}
+					if m.refocusAfterHistory(caretOwner) {
+						reveal = true
+					}
 					id := m.selected
+					if reveal && m.tree.Held() {
+						// Writing goes on here, so this is now the node to keep in place.
+						m.tree.Hold(id)
+					}
+					// Where this node is and whether it is in view depends on its size
+					// and on those of the nodes it hangs from, so estimates will not do.
+					if i, ok := m.itemIndex[id]; ok && i >= 0 && i < len(m.items) {
+						for depth := m.items[i].Depth + 1; i >= 0 && depth > 0; i-- {
+							if m.items[i].Depth >= depth {
+								continue
+							}
+							depth = m.items[i].Depth
+							if body := m.bodies[m.items[i].ID]; body != nil && body.needsMeasure(bodyOpts) {
+								body.measure(bodyOpts)
+								m.items[i].Width, m.items[i].Height = body.w, body.h
+								m.layoutRevision++
+							}
+						}
+					}
 					if !m.foldInitialized && len(m.items) > 0 {
 						m.foldInitialized = true
 						if len(m.items) > 80 {
@@ -1740,12 +1896,28 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 					m.focusID = ""
 
 					viewRoot, viewItems, crumbs := m.viewTree()
+					m.refreshSearchMatches(e, viewRoot, viewItems)
+					if m.searchFocus && slices.Contains(m.searchMatches, id) {
+						// The bar opens with this match lit, so it has to be in sight.
+						locate = true
+					}
+					pg := pageOf(o.Page, o.Theme)
 					m.updateMotion()
 					preparedThisFrame := 0
-					moreToPrepare := false
-					treeOpts := m.resolvedMindMapOptions(mindmap.Options{
+					refreshing := false
+					refreshNext := func() {
+						if !refreshing {
+							refreshing = true
+							// This layout may be replaced before the node takes the focus.
+							if focusID != "" && m.focusID == "" {
+								m.focusID = focusID
+							}
+							c.After(0, m.refresh)
+						}
+					}
+					mo := m.resolvedMindMapOptions(mindmap.Options{
 						LayoutRevision: m.layoutRevision, Colors: colors, MaxWidth: m.wrapWidth, Locate: locate, BothSides: bothSides, Zoom: m.zoom, Selected: id, FocusID: focusID, Reveal: reveal, Pan: m.pan, PanEnd: m.refresh,
-						Visible: ui.Rect{X: -m.panX, Y: -m.panY, W: v.W, H: v.H},
+						Moved: m.keepHeld, Viewport: m.inView,
 						Prepare: func(i int) bool {
 							item := &viewItems[i]
 							body := m.bodies[item.ID]
@@ -1757,7 +1929,7 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 								return false
 							}
 							if preparedThisFrame >= mapPrepareBudget && !isSelected {
-								moreToPrepare = true
+								refreshNext()
 								return false
 							}
 							body.measure(bodyOpts)
@@ -1765,13 +1937,20 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 							if fullIdx, ok := m.itemIndex[item.ID]; ok && fullIdx >= 0 && fullIdx < len(m.items) {
 								m.items[fullIdx].Width, m.items[fullIdx].Height = body.w, body.h
 							}
+							m.layoutRevision++
 							preparedThisFrame++
+							if m.autoFit {
+								// Fit the map again, now that this size is known.
+								refreshNext()
+							}
 							return true
 						},
 						Chosen: func(id string) {
 							if id != "" {
 								m.selected = id
-								e.RevealBlock(id)
+								m.focusID = id
+								m.keyNode = id
+								e.revealBlock(id, false)
 								c.After(0, m.refresh)
 							}
 						},
@@ -1781,26 +1960,40 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 							}
 							m.selected = targetID
 							m.focusID = targetID
+							m.keyNode = targetID
 							m.locatePending = true
 							e.ScrollToBlock(targetID)
 							e.flashBlock(targetID)
 							c.After(0, m.refresh)
 						},
 						OnNodeKey: func(nodeID string, ev ui.KeyEvent) bool {
-							return m.handleXMindNodeKey(e, nodeID, ev)
+							return m.handleNodeKey(e, nodeID, ev)
+						},
+						OnNodeFocus: func(nodeID string, focused bool) {
+							if focused {
+								m.focusedNode = nodeID
+								return
+							}
+							if nodeID == m.focusedNode {
+								m.focusedNode = ""
+							}
+							if nodeID == m.keyNode {
+								m.keyNode = ""
+							}
 						},
 						NodeMenu: func(node ui.Element, nodeID string) {
 							glassContextMenu(node, t, e.page, func(menu *PopupMenu) {
 								m.buildNodeMenu(menu, e, nodeID, viewItems)
 							})
 						},
-						FoldLabel: i18n.T("折叠"), UnfoldLabel: i18n.T("展开"),
+						Highlights:           m.searchHighlights(),
+						HighlightFill:        pg.FindMatch,
+						HighlightCurrentFill: pg.FindCurrent,
+						FoldLabel:            i18n.T("折叠"), UnfoldLabel: i18n.T("展开"),
 					}, bothSides)
-					tree := mindmap.View(&m.tree, viewRoot, viewItems, treeOpts)
-					if moreToPrepare {
-						c.After(0, m.refresh)
-					}
-					if m.autoFit && v.W > 0 && v.H > 0 && m.tree.Width > 0 && m.tree.Height > 0 {
+					// Only nodes in view are built, so the view is chosen first.
+					m.tree.Arrange(viewRoot, viewItems, mo)
+					if m.autoFit && !m.tree.Held() && v.W > 0 && v.H > 0 && m.tree.Width > 0 && m.tree.Height > 0 {
 						fit := min(1, min(v.W/m.tree.Width, v.H/m.tree.Height))
 						floor := float32(0.55)
 						if m.fitRequested {
@@ -1809,7 +2002,7 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 						next := max(floor, fit)
 						if next != m.zoom {
 							m.zoom = next
-							c.After(0, m.refresh)
+							refreshNext()
 						}
 						m.panX = (v.W - m.tree.Width*next) / 2
 						m.panY = (v.H - m.tree.Height*next) / 2
@@ -1818,8 +2011,16 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 						}
 					} else if v.W > 0 && (reveal || locate) {
 						m.locate(v)
+					} else if v.W > 0 && resized {
+						m.keepInView()
 					}
-					offset := ui.NewSignal(ui.Point{X: m.panX, Y: m.panY})
+					if v.W > 0 && (reveal || locate) {
+						m.clearFindBar(v)
+					}
+					mo.Zoom = m.zoom
+					tree := mindmap.View(&m.tree, viewRoot, viewItems, mo)
+					// keepHeld writes it as the tree is laid out, while the view is built.
+					offset := ui.NewSignal(ui.Point{X: m.panX, Y: m.panY}).OwnedWrite()
 					m.offset = offset
 					ui.OnCleanup(func() {
 						if m.offset == offset {
@@ -1840,7 +2041,11 @@ func (m *MindMap) View(e *Editor, o Options, width float32, colors []mygostyle.C
 			ui.DynamicOn(func() uint64 { return revision() }, func(uint64) {
 				_, viewItems, _ := m.viewTree()
 				m.studioOverlay(t, o.Page, viewItems, m.viewH)
-				m.studioSearchOverlay(t, o.Page, e)
+			})
+			ui.DynamicOn(func() bool { revision(); return m.searchOpen }, func(open bool) {
+				if open {
+					m.searchOverlay(e, o, func() float32 { return stageSize.Get().Width }, revision)
+				}
 			})
 		})
 	})

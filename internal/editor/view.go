@@ -176,6 +176,7 @@ type Editor struct {
 	tableCellSel                  tableCellSelection
 	cellFillOpen, cellFillOpened  bool
 	cellAlignOpen, cellVAlignOpen bool
+	tableStyleOpen                bool
 	foldButtons                   []foldButton
 	revealKey                     [2]uint64
 	find                          finder
@@ -263,6 +264,7 @@ type Editor struct {
 	outlineState                  outlineState
 	minimap                       minimapState
 	pointer                       ui.Point
+	flowHover                     flowHover
 	pointerInside                 bool
 	clickSeq                      uint64
 	clickPoint                    ui.Point
@@ -317,6 +319,7 @@ type Editor struct {
 	sourcePreview               sourcePreview
 	mathEditing, laidMath       string
 	mermaidEditing, laidMermaid string
+	mermaidSource               mermaidSource
 	boardEditing, laidBoard     string
 	boardHoverID                string
 	boardFocusPending           bool
@@ -564,9 +567,14 @@ type row struct {
 // decoration is what the page draws behind its text: the fill of a code
 // block or callout, the bar of a quote, a table's cells.
 type decoration struct {
-	kind   string
-	rect   ui.Rect
-	header bool
+	kind         string
+	rect         ui.Rect
+	header       bool
+	headerRow    bool
+	headerCol    bool
+	hasHeaderRow bool
+	hasHeaderCol bool
+	tableStyle   string
 	// table is the whole table a cell belongs to, which clips its header's
 	// fill to the table's rounded corners; right and below draw the cell's
 	// inner rules, so neighbouring cells share one hairline.
@@ -1072,6 +1080,7 @@ type Options struct {
 	HideHeader         bool
 	CompactMargins     bool
 	ShowWordBadge      bool
+	BottomRightAddon   func()
 	// Database Linked View embed integration callbacks.
 	LoadDatabase     func(target string) (*database.Store, dbview.Options, uint64, error)
 	OpenDatabase     func(target, viewID string, split bool)
@@ -1436,7 +1445,7 @@ func View(e *Editor, o Options) ui.Element {
 					e.focused = focused
 					if focused {
 						e.lastInput = c.Now()
-					} else {
+					} else if e.colors != nil && e.colors.picker == nil {
 						e.colors = nil
 					}
 					e.invalidate()
@@ -1646,6 +1655,7 @@ func View(e *Editor, o Options) ui.Element {
 					}
 					handled := e.input(ev, services.Clipboard().Text, services.WriteClipboard, o.OpenLink)
 					if !handled && ev.Kind == canvasinput.Scroll && e.scrollVirtualPage(ev) {
+						mount.scrollbars.NotifyScroll(ev.DX, ev.DY)
 						if o.OnVirtualWheel != nil {
 							o.OnVirtualWheel()
 						}
@@ -1838,6 +1848,7 @@ func View(e *Editor, o Options) ui.Element {
 					e.watchMermaid()
 					e.watchInline()
 					e.layoutForView(opts)
+					e.holdMermaidSource()
 					if e.dragCardHeight > 0 {
 						// The first move may already be over a newly exposed row.
 						e.updateBlockDrag(e.dragX, e.Scroll.Y()+e.dragViewportY)
@@ -2062,10 +2073,10 @@ func View(e *Editor, o Options) ui.Element {
 			return countBadge{true, rightReserve + minimapRoom, e.wordCount(), e.Doc.Goal, selStart, selEnd, selRev}
 		}, func(badge countBadge) {
 			if badge.enabled {
-				e.wordCornerBadge(badge.offset)
+				e.wordCornerBadge(badge.offset, o.BottomRightAddon)
 			}
 		})
-		uiscroll.Attach(scroll, uiscroll.Options{
+		mount.scrollbars = uiscroll.Attach(scroll, uiscroll.Options{
 			Vertical:   true,
 			Horizontal: true,
 			Track:      e.Scroll.Track(),
@@ -2177,6 +2188,31 @@ func View(e *Editor, o Options) ui.Element {
 		e.completeMenu(surface)
 		e.calcPopover(surface)
 		e.databasePickerControl(surface, o)
+	})
+	// Preserve input focus and pointer capture while a custom color is edited.
+	type colorMenuState struct {
+		panel  *inlineColorPanel
+		picker *inlinePicker
+		rev    uint64
+	}
+	ui.DynamicOn(func() colorMenuState {
+		rev := layoutUpdate.Get()
+		p := e.colors
+		if p == nil {
+			return colorMenuState{}
+		}
+		if !e.colorTargetActive(p.target) {
+			e.colors = nil
+			return colorMenuState{}
+		}
+		if p.picker != nil {
+			rev = 0
+		}
+		return colorMenuState{p, p.picker, rev}
+	}, func(st colorMenuState) {
+		if st.panel != nil {
+			st.panel.menu(surface, layoutUpdate)
+		}
 	})
 	ui.DynamicOn(func() tableToolbarKey {
 		layoutUpdate.Get()
@@ -3374,16 +3410,18 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 				tb := d.table
 				tb.X += bounds.X
 				tb.Y += bounds.Y + e.ownerVisualDY(d.ownerID)
-				if d.header {
-					p.Clip(tb, 8, func() { p.Fill(r, e.page.TableHeader, 0) })
-				} else if d.rowIdx >= 1 && d.rowIdx%2 == 1 && d.tone == "" && e.page.TableStripe != (s.Color{}) && !e.isTableCellSelected(d, hasCellSel, cellSelTable, cellSelRange) {
-					p.Clip(tb, 8, func() { p.Fill(r, e.page.TableStripe, 0) })
+				rad := tableCornerRadius(d.tableStyle)
+				pal := tableStylePalette(e.page, t)
+				if tableCellShowsHeaderFill(d) {
+					p.Clip(tb, rad, func() { p.Fill(r, e.page.TableHeader, 0) })
+				} else if tableCellShowsStripeFill(d, e.page) && !e.isTableCellSelected(d, hasCellSel, cellSelTable, cellSelRange) {
+					p.Clip(tb, rad, func() { p.Fill(r, pal.stripe, 0) })
 				}
 				if fill, ok := e.page.CellFills[d.tone]; ok {
-					p.Clip(tb, 8, func() { p.Fill(r, fill, 0) })
+					p.Clip(tb, rad, func() { p.Fill(r, fill, 0) })
 				}
 			case "table":
-				p.Border(r, e.page.TableLine, 1, 8)
+				e.paintTableOuterFrame(p, r, d, t)
 			}
 		}
 		for i := range e.decorationSpace.between(top, bottom) {
@@ -3398,11 +3436,12 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 			r := d.rect
 			r.X += bounds.X + ddx
 			r.Y += bounds.Y + ddy
-			if d.right {
-				p.Line(r.X+r.W, r.Y, r.X+r.W, r.Y+r.H, 1, e.page.TableLine)
+			pal := tableStylePalette(e.page, t)
+			if sw, col, ok := tableCellRightRule(d, pal); ok {
+				p.Line(r.X+r.W, r.Y, r.X+r.W, r.Y+r.H, sw, col)
 			}
-			if d.below {
-				p.Line(r.X, r.Y+r.H, r.X+r.W, r.Y+r.H, 1, e.page.TableLine)
+			if sw, col, ok := tableCellBelowRule(d, pal); ok {
+				p.Line(r.X, r.Y+r.H, r.X+r.W, r.Y+r.H, sw, col)
 			}
 		}
 	}
@@ -3475,6 +3514,11 @@ func (e *Editor) paint(p *ui.Painter, bounds ui.Rect, t *ui.Theme, caret bool) {
 					if r.mathHidden && r.math != nil {
 						w, h := r.math.W*r.mathScale, (r.math.Ascent+r.math.Descent)*r.mathScale
 						p.Fill(ui.Rect{X: bounds.X + r.rect.X + dx + (r.rect.W-w)/2 - 3, Y: bounds.Y + r.rect.Y + dy + r.mathTop - 2, W: w + 6, H: h + 4}, t.Selection, 3)
+					} else if r.mermaidHidden && r.mermaid != nil && !textSelected {
+						// A frame, as around a selected picture: a fill would drown
+						// the diagram's own tints. It leaves room for the buttons.
+						mh := r.mermaid.H * r.mermaidScale
+						p.Border(ui.Rect{X: bounds.X + r.rect.X + dx - 3, Y: bounds.Y + r.rect.Y + dy, W: r.rect.W + 6, H: mh + 2*mermaidMargin}, t.Accent, 2, 10)
 					} else if r.mermaidHidden && r.mermaid != nil {
 						mw, mh := r.mermaid.W*r.mermaidScale, r.mermaid.H*r.mermaidScale
 						p.Fill(ui.Rect{X: bounds.X + r.rect.X + dx + (r.rect.W-mw)/2 - 3, Y: bounds.Y + r.rect.Y + dy + r.mermaidTop - 2, W: mw + 6, H: mh + 4}, t.Selection, 4)

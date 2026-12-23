@@ -235,10 +235,10 @@ func TestMindMapStudioPluginLifecycleAndControls(t *testing.T) {
 		t.Fatalf("click node search: %v", err)
 	}
 	tt.Frame()
-	if _, ok := tt.Find("关闭搜索"); !ok {
+	if _, ok := tt.Find("关闭 (Esc)"); !ok {
 		t.Fatal("floating node search bar did not open")
 	}
-	if err := tt.Click("关闭搜索"); err != nil {
+	if err := tt.Click("关闭 (Esc)"); err != nil {
 		t.Fatalf("close node search: %v", err)
 	}
 	tt.Frame()
